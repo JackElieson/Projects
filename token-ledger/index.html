@@ -145,6 +145,7 @@
   .syncbar button { font: 600 12.5px system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--ink); color: var(--page);
     border: none; border-radius: 7px; padding: 6px 12px; cursor: pointer; }
   .syncbar button:disabled { opacity: 0.5; cursor: default; }
+  .srclines { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
   footer { color: var(--muted); font-size: 12.5px; margin-top: 4px; }
 </style>
 
@@ -153,10 +154,13 @@
     <h1>Claude Token Ledger</h1>
     <span class="stamp" id="stamp"></span>
   </header>
-  <p class="subnote">API-equivalent cost of Claude Code usage (covered by the Max subscription): local ccusage data from one computer, plus cloud sessions (phone and web) synced from your account. Cache reads are included in token totals.</p>
+  <p class="subnote">API-equivalent cost of Claude Code usage (covered by the Max subscription): local ccusage data from one computer, Claude Code sessions on the NAS, plus cloud sessions (phone and web) synced from your account. Cache reads are included in token totals.</p>
 
   <div class="syncbar">
-    <span id="sync-status">Cloud sessions: checking…</span>
+    <span class="srclines">
+      <span id="sync-status">Cloud sessions: checking…</span>
+      <span id="machine-status" hidden></span>
+    </span>
     <button id="sync-btn" hidden>Sync cloud sessions</button>
   </div>
 
@@ -195,7 +199,7 @@
     <div class="showall"><button id="showall-btn"></button></div>
   </div>
 
-  <footer>Costs are what this usage would bill at API list prices. Source: <span style="font-variant-numeric: tabular-nums">history.json</span> accumulated daily by build.py.</footer>
+  <footer>Costs are what this usage would bill at API list prices. Source: <span style="font-variant-numeric: tabular-nums">history.json</span> accumulated daily by build.py. NAS usage comes from the request log saved on the NAS.</footer>
 </div>
 
 <script>
@@ -469,6 +473,11 @@ drawDaily();
 // Claude Code Remote connector; Claude can also write the same documents.
 const CCR = "Claude Code Remote";
 const cloudDocs = new Map();
+// Other computers: one document per machine and month in the "machines" collection:
+//   { machine: <name>, month: "YYYY-MM", through: <last request time>, days: { same shape as above } }
+// Claude writes them from the usage log each machine keeps; the page only reads them.
+const machineDocs = new Map();
+const machineEl = document.getElementById("machine-status");
 const statusEl = document.getElementById("sync-status");
 const syncBtn = document.getElementById("sync-btn");
 let syncing = false;
@@ -481,7 +490,7 @@ function mergedDays() {
     for (const [id, v] of Object.entries(d.m)) m[id] = { c: v.c, i: v.i, o: v.o, cw: v.cw, cr: v.cr };
     byDate.set(d.d, m);
   }
-  for (const doc of cloudDocs.values()) {
+  for (const doc of [...cloudDocs.values(), ...machineDocs.values()]) {
     for (const [date, models] of Object.entries(doc.days || {})) {
       if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
       const m = byDate.get(date) || {};
@@ -518,7 +527,30 @@ function cloudSummary() {
   if (coworkState === "ok" && !cw) return base + " No Cowork usage found.";
   return base;
 }
-function showStatus() { statusEl.textContent = syncNote || cloudSummary(); }
+function machineSummary() {
+  const by = new Map();
+  for (const doc of machineDocs.values()) {
+    const name = String(doc.machine || "another computer");
+    const s = by.get(name) || { cost: 0, days: new Set(), through: "" };
+    by.set(name, s);
+    for (const [date, models] of Object.entries(doc.days || {})) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+      s.days.add(date);
+      if (date > s.through) s.through = date;
+      for (const v of Object.values(models || {})) s.cost += Number(v && v.c) || 0;
+    }
+  }
+  return [...by.entries()].filter(([, s]) => s.days.size).map(([name, s]) =>
+    "Claude Code on " + name + ": " + fmtMoney(s.cost) + " across " + s.days.size + " day" + (s.days.size === 1 ? "" : "s") +
+    " included, through " + fmtDate(s.through) + "."
+  ).join(" ");
+}
+function showMachines() {
+  const text = machineSummary();
+  machineEl.textContent = text;
+  machineEl.hidden = !text;
+}
+function showStatus() { statusEl.textContent = syncNote || cloudSummary(); showMachines(); }
 function refresh() { renderAll(mergedDays()); showStatus(); }
 
 function localDate(iso) {
@@ -675,6 +707,13 @@ renderAll(DATA.days);
       startSync();
     }
   }, () => { clearTimeout(slow); first = false; statusEl.textContent = "Cloud sessions: couldn't load saved data."; });
+
+  db.collection("machines").onSnapshot((snap) => {
+    machineDocs.clear();
+    for (const d of snap.docs) { const body = d.data(); if (body) machineDocs.set(d.id, body); }
+    renderAll(mergedDays());
+    showMachines();
+  }, () => { machineEl.textContent = "Usage from other computers couldn't be loaded."; machineEl.hidden = false; });
 
   async function startSync() {
     if (!mcp) return; // no connector here: saved cloud data still shows
