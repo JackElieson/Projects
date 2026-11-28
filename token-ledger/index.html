@@ -571,6 +571,8 @@ function unwrap(result) {
   if (p && p.ccr) p = p.ccr;
   if (p && Array.isArray(p.data)) return p;
   if (Array.isArray(p)) return { data: p };
+  // A page with no matching events has paging fields but no data at all.
+  if (p && typeof p === "object" && ("has_more" in p || "first_id" in p || "last_id" in p)) return Object.assign({}, p, { data: [] });
   // Unrecognized answer: describe its shape so the status line can say what came back.
   const raw = result && result.payload;
   let shape = raw === undefined ? "no payload" : typeof raw;
@@ -589,46 +591,56 @@ async function callOnce(mcp, tool, input) {
   }
 }
 
-function addUsage(days, ev) {
+const USAGE_KEYS = { c: "costUSD", i: "inputTokens", o: "outputTokens", cw: "cacheCreationInputTokens", cr: "cacheReadInputTokens" };
+
+// Adds one finished turn's usage to its day. Newer sessions report each turn's own usage;
+// older ones only report a running total, so the turn is that total minus the previous one.
+function addUsage(days, ev, running) {
   const res = ev.result || {};
   const body = res.internal_anthropic_catchall || res;
-  const usage = body.model_usage_since_last_result;
+  const perTurn = body.model_usage_since_last_result;
+  const total = body.modelUsage;
   const date = localDate(ev.created_at);
-  if (!usage || typeof usage !== "object" || !date) return;
-  const day = days[date] || (days[date] = {});
-  for (const [model, u] of Object.entries(usage)) {
-    if (!u || typeof u !== "object") continue;
-    const t = day[model] || (day[model] = { c: 0, i: 0, o: 0, cw: 0, cr: 0 });
-    t.c += Number(u.costUSD) || 0;
-    t.i += Number(u.inputTokens) || 0;
-    t.o += Number(u.outputTokens) || 0;
-    t.cw += Number(u.cacheCreationInputTokens) || 0;
-    t.cr += Number(u.cacheReadInputTokens) || 0;
+  const hasTurn = perTurn && typeof perTurn === "object";
+  const hasTotal = total && typeof total === "object";
+  if (date && (hasTurn || hasTotal)) {
+    const day = days[date] || (days[date] = {});
+    for (const [model, u] of Object.entries(hasTurn ? perTurn : total)) {
+      if (!u || typeof u !== "object") continue;
+      const before = (!hasTurn && running[model]) || {};
+      const t = day[model] || (day[model] = { c: 0, i: 0, o: 0, cw: 0, cr: 0 });
+      for (const [k, field] of Object.entries(USAGE_KEYS)) {
+        const v = Number(u[field]) || 0;
+        const prev = Number(before[field]) || 0;
+        t[k] += hasTurn ? v : (v >= prev ? v - prev : v); // a total that went down has restarted
+      }
+    }
   }
+  if (hasTotal) for (const [model, u] of Object.entries(total)) if (u && typeof u === "object") running[model] = u;
 }
 
-// Reads one session's finished turns, newest page first, stopping at a turn already counted.
+// Reads all of one session's finished turns and recomputes its usage from scratch,
+// so syncing the same session again can never double-count.
 async function syncSession(mcp, db, s) {
-  const prev = cloudDocs.get(s.id);
-  const seen = new Set(prev && Array.isArray(prev.seen) ? prev.seen : []);
-  const days = prev && prev.days ? JSON.parse(JSON.stringify(prev.days)) : {};
-  let before, reachedSeen = false;
-  for (let page = 0; page < 2000 && !reachedSeen; page++) {
+  const events = new Map();
+  let before;
+  for (let page = 0; page < 2000; page++) {
     const input = { session_id: s.id, kinds: ["result"], limit: 100 };
     if (before) input.before_id = before;
     const r = await callOnce(mcp, "list_events", input);
     if (r.bad) throw { code: "bad_shape", message: r.bad };
     for (const ev of r.data) {
       const id = ev && ev.result && ev.result.uuid;
-      if (!id) continue;
-      if (seen.has(id)) { reachedSeen = true; continue; }
-      seen.add(id);
-      addUsage(days, ev);
+      if (id) events.set(id, ev);
     }
     if (!r.has_more || !r.first_id || r.first_id === before) break;
     before = r.first_id;
   }
-  const doc = { u: s.updated_at || "", k: s.kind || "cloud", seen: [...seen], days };
+  const days = {}, running = {};
+  [...events.values()]
+    .sort((a, b) => String(a.created_at) < String(b.created_at) ? -1 : 1)
+    .forEach(ev => addUsage(days, ev, running));
+  const doc = { u: s.updated_at || "", k: s.kind || "cloud", days };
   await db.collection("cloud").doc(s.id).set(doc);
   cloudDocs.set(s.id, doc);
 }
