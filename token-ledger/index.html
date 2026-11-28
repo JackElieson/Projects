@@ -502,16 +502,21 @@ function mergedDays() {
   });
 }
 
+let coworkState = ""; // "", "ok" or "unavailable" after a sync in this visit
 function cloudSummary() {
-  let cost = 0, n = 0;
+  let cost = 0, n = 0, cw = 0;
   for (const doc of cloudDocs.values()) {
     let had = false;
     for (const models of Object.values(doc.days || {}))
       for (const v of Object.values(models || {})) { cost += Number(v && v.c) || 0; had = true; }
-    if (had) n++;
+    if (had) { n++; if (doc.k === "cowork") cw++; }
   }
-  return n ? "Cloud sessions: " + fmtMoney(cost) + " across " + n + " session" + (n === 1 ? "" : "s") + " included."
-           : "Cloud sessions: none synced yet.";
+  const base = n ? "Cloud sessions: " + fmtMoney(cost) + " across " + n + " session" + (n === 1 ? "" : "s") + " included"
+    + (cw ? " (" + cw + " Cowork)." : ".")
+    : "Cloud sessions: none synced yet.";
+  if (coworkState === "unavailable") return base + " Cowork sessions couldn't be read from this view.";
+  if (coworkState === "ok" && !cw) return base + " No Cowork usage found.";
+  return base;
 }
 function showStatus() { statusEl.textContent = syncNote || cloudSummary(); }
 function refresh() { renderAll(mergedDays()); showStatus(); }
@@ -582,7 +587,7 @@ async function syncSession(mcp, db, s) {
     if (!r.has_more || !r.first_id || r.first_id === before) break;
     before = r.first_id;
   }
-  const doc = { u: s.updated_at || "", seen: [...seen], days };
+  const doc = { u: s.updated_at || "", k: s.kind || "cloud", seen: [...seen], days };
   await db.collection("cloud").doc(s.id).set(doc);
   cloudDocs.set(s.id, doc);
 }
@@ -608,18 +613,30 @@ async function runSync(mcp, db) {
   try {
     syncNote = "Checking your cloud sessions…"; showStatus();
     const todo = [];
-    let after, guard = 0;
-    while (guard++ < 300) {
-      const input = { limit: 100 };
-      if (after) input.after_id = after;
-      const r = await callOnce(mcp, "list_sessions", input);
-      for (const s of r.data) {
-        if (!s || !s.id || s.environment_kind !== "anthropic_cloud") continue;
-        const have = cloudDocs.get(s.id);
-        if (!have || have.u !== (s.updated_at || "")) todo.push(s);
+    const queued = new Set();
+    const listAll = async (extra, kind, accept) => {
+      let after, guard = 0;
+      while (guard++ < 300) {
+        const input = Object.assign({ limit: 100 }, extra);
+        if (after) input.after_id = after;
+        const r = await callOnce(mcp, "list_sessions", input);
+        for (const s of r.data) {
+          if (!s || !s.id || queued.has(s.id) || !accept(s)) continue;
+          queued.add(s.id);
+          const have = cloudDocs.get(s.id);
+          if (!have || have.u !== (s.updated_at || "")) todo.push({ id: s.id, updated_at: s.updated_at, kind });
+        }
+        if (!r.has_more || !r.last_id || r.last_id === after) break;
+        after = r.last_id;
       }
-      if (!r.has_more || !r.last_id || r.last_id === after) break;
-      after = r.last_id;
+    };
+    await listAll({}, "cloud", (s) => s.environment_kind === "anthropic_cloud");
+    // Cowork sessions are only listed when asked for by tag, and not every view may ask.
+    try {
+      await listAll({ tags: ["cowork-local", "cowork-remote"] }, "cowork", () => true);
+      coworkState = "ok";
+    } catch (err) {
+      coworkState = "unavailable";
     }
     let done = 0;
     for (const s of todo) {
