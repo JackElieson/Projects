@@ -550,7 +550,8 @@ function showMachines() {
   machineEl.textContent = text;
   machineEl.hidden = !text;
 }
-function showStatus() { statusEl.textContent = syncNote || cloudSummary(); showMachines(); }
+let lastRun = "";
+function showStatus() { statusEl.textContent = syncNote || (cloudSummary() + lastRun); showMachines(); }
 function refresh() { renderAll(mergedDays()); showStatus(); }
 
 function localDate(iso) {
@@ -568,7 +569,14 @@ function unwrap(result) {
     try { p = JSON.parse(p.slice(a, b + 1)); } catch (e) { p = null; }
   }
   if (p && p.ccr) p = p.ccr;
-  return p && Array.isArray(p.data) ? p : { data: [] };
+  if (p && Array.isArray(p.data)) return p;
+  if (Array.isArray(p)) return { data: p };
+  // Unrecognized answer: describe its shape so the status line can say what came back.
+  const raw = result && result.payload;
+  let shape = raw === undefined ? "no payload" : typeof raw;
+  if (raw && typeof raw === "object") shape = "keys: " + Object.keys(raw).slice(0, 8).join(", ");
+  else if (typeof raw === "string") shape = "text: " + raw.slice(0, 120);
+  return { data: [], bad: shape };
 }
 
 async function callOnce(mcp, tool, input) {
@@ -609,6 +617,7 @@ async function syncSession(mcp, db, s) {
     const input = { session_id: s.id, kinds: ["result"], limit: 100 };
     if (before) input.before_id = before;
     const r = await callOnce(mcp, "list_events", input);
+    if (r.bad) throw { code: "bad_shape", message: r.bad };
     for (const ev of r.data) {
       const id = ev && ev.result && ev.result.uuid;
       if (!id) continue;
@@ -636,7 +645,9 @@ function explain(err) {
     return "Cloud sync isn't supported in this view.";
   if (code === "quota_exceeded" || code === "invalid_argument" || code === "revoked")
     return "Couldn't save synced usage (" + code + ").";
-  return "Sync paused (" + (code || "error") + "). Tap Sync to pick up where it stopped.";
+  const detail = err && err.message ? ": " + String(err.message).slice(0, 160) : "";
+  if (code === "bad_shape") return "Sync stopped: the answer came back in a format this page doesn't understand (" + detail.slice(2) + ").";
+  return "Sync paused (" + (code || "error") + detail + "). Tap Sync to pick up where it stopped.";
 }
 
 async function runSync(mcp, db) {
@@ -645,6 +656,7 @@ async function runSync(mcp, db) {
   try {
     syncNote = "Checking your cloud sessions…"; showStatus();
     const todo = [];
+    let checked = 0;
     const queued = new Set();
     const listAll = async (extra, kind, accept) => {
       let after, guard = 0;
@@ -652,6 +664,8 @@ async function runSync(mcp, db) {
         const input = Object.assign({ limit: 100 }, extra);
         if (after) input.after_id = after;
         const r = await callOnce(mcp, "list_sessions", input);
+        if (r.bad) throw { code: "bad_shape", message: r.bad };
+        checked += r.data.length;
         for (const s of r.data) {
           if (!s || !s.id || queued.has(s.id) || !accept(s)) continue;
           queued.add(s.id);
@@ -663,6 +677,7 @@ async function runSync(mcp, db) {
       }
     };
     await listAll({}, "cloud", (s) => s.environment_kind === "anthropic_cloud");
+    lastRun = " Last sync checked " + checked + " sessions, " + queued.size + " cloud, " + todo.length + " new or changed.";
     // Cowork sessions are only listed when asked for by tag, and not every view may ask.
     try {
       await listAll({ tags: ["cowork-local", "cowork-remote"] }, "cowork", () => true);
